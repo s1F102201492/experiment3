@@ -5,6 +5,7 @@ import {
   MANUAL_SHUTTERS,
   applyDeviceExposure,
   applyManualExposure,
+  MANUAL_TRACK_MODES,
   NIGHT_SCENE_LEVEL,
   calibrateForScene,
   exposureTimeToShutter,
@@ -158,7 +159,7 @@ const trackExposureModeLabel = {
   manual: "手動",
   continuous: "自動",
   "single-shot": "単発自動",
-  none: "なし",
+  none: "手動（自動露出オフ）",
 };
 
 function ExposureChart({ label, values, format }) {
@@ -1017,7 +1018,7 @@ export default function TestPage() {
                           <br />
                           要求: {formatExposurePair(manualCheck.requested)} ／ 実際:{" "}
                           {formatExposurePair(manualCheck.actual)}
-                          {manualCheck.actual.mode !== "manual"
+                          {!MANUAL_TRACK_MODES.has(manualCheck.actual.mode)
                             ? `（カメラの露出モードが「${trackExposureModeLabel[manualCheck.actual.mode] ?? manualCheck.actual.mode ?? "不明"}」のままです）`
                             : ""}
                           <br />
@@ -1036,7 +1037,7 @@ export default function TestPage() {
                           ) : (
                             <>
                               <br />
-                              エラーは返っていません（カメラが設定を黙って無視しています）。
+                              エラーは返っていません。カメラが値を受け付けなかったか、対応できる値に丸めた可能性があります。
                             </>
                           )}
                         </p>
