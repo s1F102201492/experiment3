@@ -10,10 +10,18 @@ import {
   calibrateForScene,
   exposureTimeToShutter,
   formatShutter,
+  measureSceneBrightness,
   isFlickerSafe,
   isShutterSupported,
   readExposureSupport,
 } from "@/lib/cameraExposure";
+import {
+  DIAGNOSIS,
+  DIAGNOSIS_ORDER,
+  countDiagnoses,
+  diagnoseFrame,
+  topFailure,
+} from "@/lib/frameDiagnosis";
 import { combineSignalJudgement, measureLamps } from "@/lib/lampPosition";
 import { LLM_PROVIDERS, useLlmProvider } from "@/lib/llmProvider";
 import { createSignalDetector, MODEL_URL } from "@/lib/signalDetector";
@@ -31,6 +39,78 @@ const MIN_FRAMES_FOR_ANALYSIS = WINDOW_FRAMES / 2;
 const REPEAT_SPEECH_MS = 4000;
 const EXPOSURE_POLL_MS = 500;
 const EXPOSURE_HISTORY = 60;
+const FRAME_LOG_LIMIT = 600;
+const FRAME_SUMMARY_FRAMES = 100;
+const FRAME_TABLE_ROWS = 50;
+
+const stageStyle = {
+  exposure: { bar: "bg-violet-500", text: "text-violet-700 dark:text-violet-300", label: "露光" },
+  box: { bar: "bg-red-500", text: "text-red-700 dark:text-red-300", label: "信号の枠（YOLO）" },
+  color: { bar: "bg-amber-500", text: "text-amber-700 dark:text-amber-300", label: "赤青の判定" },
+  ok: { bar: "bg-emerald-500", text: "text-emerald-700 dark:text-emerald-300", label: "成功" },
+  error: { bar: "bg-zinc-500", text: "text-zinc-600 dark:text-zinc-400", label: "エラー" },
+};
+
+function formatLogTime(iso) {
+  return iso.replace("T", " ").slice(11, 23);
+}
+
+function formatFrameJudgement(entry) {
+  if (entry.state === null || entry.state === undefined) return "判定できず";
+  if (entry.state === 0) return "消灯";
+  return entry.color === "red" ? "赤点灯" : "青点灯";
+}
+
+function DiagnosisSummary({ entries }) {
+  const codes = entries.map((entry) => entry.code);
+  const counts = countDiagnoses(codes);
+  const total = codes.length;
+  const failure = topFailure(codes);
+  const stageCounts = {};
+  for (const code of DIAGNOSIS_ORDER) {
+    const { stage } = DIAGNOSIS[code];
+    stageCounts[stage] = (stageCounts[stage] ?? 0) + counts[code];
+  }
+  const percent = (count) => Math.round((count / Math.max(1, total)) * 100);
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex h-6 w-full overflow-hidden rounded-lg bg-zinc-200 dark:bg-zinc-800">
+        {DIAGNOSIS_ORDER.filter((code) => counts[code] > 0).map((code) => (
+          <div
+            key={code}
+            title={`${DIAGNOSIS[code].label} ${counts[code]}`}
+            className={`${stageStyle[DIAGNOSIS[code].stage].bar} border-r border-white/40`}
+            style={{ width: `${(counts[code] / total) * 100}%` }}
+          />
+        ))}
+      </div>
+      <p className="text-sm">
+        段階別:{" "}
+        {["exposure", "box", "color", "ok", "error"]
+          .filter((stage) => stageCounts[stage] > 0)
+          .map((stage) => (
+            <span key={stage} className={`mr-3 font-medium ${stageStyle[stage].text}`}>
+              {stageStyle[stage].label} {percent(stageCounts[stage])}%
+            </span>
+          ))}
+      </p>
+      <p className="text-sm font-semibold">
+        {failure
+          ? `いちばん多い失敗: ${DIAGNOSIS[failure.code].label}（${failure.count}/${total} フレーム、${percent(failure.count)}%）`
+          : "失敗はありません。"}
+      </p>
+      <ul className="grid gap-1 text-xs sm:grid-cols-2">
+        {DIAGNOSIS_ORDER.filter((code) => counts[code] > 0).map((code) => (
+          <li key={code} className="flex items-center gap-2">
+            <span className={`h-3 w-3 rounded-sm ${stageStyle[DIAGNOSIS[code].stage].bar}`} />
+            {DIAGNOSIS[code].label}: {counts[code]}（{percent(counts[code])}%）
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 function speakJapanese(text) {
   if (!text || typeof window === "undefined" || !window.speechSynthesis) {
     return;
@@ -265,6 +345,8 @@ export default function TestPage() {
   const [exposureMode, setExposureMode] = useState("calibrate");
   const [calibrationScene, setCalibrationScene] = useState("auto");
   const [manualCheck, setManualCheck] = useState(null);
+  const [frameLog, setFrameLog] = useState([]);
+  const liveExposureRef = useRef(null);
   const [manualShutter, setManualShutter] = useState(100);
   const [manualIso, setManualIso] = useState(null);
   const [appliedExposure, setAppliedExposure] = useState(null);
@@ -287,6 +369,7 @@ export default function TestPage() {
     cameraStreamRef.current = null;
     setExposureSupport(null);
     setExposureHistory([]);
+    liveExposureRef.current = null;
     setManualCheck(null);
     updateAppliedExposure(null);
   }, [updateAppliedExposure]);
@@ -301,6 +384,7 @@ export default function TestPage() {
         shutter: exposureTimeToShutter(settings.exposureTime),
         iso: settings.iso ?? null,
       };
+      liveExposureRef.current = sample;
       setExposureHistory((current) =>
         [...current, sample].slice(-EXPOSURE_HISTORY),
       );
@@ -402,8 +486,44 @@ export default function TestPage() {
     }
 
     detectingRef.current = true;
+    const live = source === "camera" ? liveExposureRef.current : null;
+    const exposure = source === "camera" ? appliedExposureRef.current : null;
     try {
       const sample = await sampleFrame();
+      const brightness = measureSceneBrightness(video);
+      const { code, clipped } = diagnoseFrame({ ...sample, exposure, brightness });
+      const { detection, measurement, judgement } = sample;
+      setFrameLog((current) =>
+        [
+          {
+            time: new Date().toISOString(),
+            source,
+            code,
+            clipped,
+            exposure_mode: live?.mode ?? null,
+            shutter: live?.shutter ?? exposure?.shutter ?? null,
+            iso: live?.iso ?? exposure?.iso ?? null,
+            exposure_matched: exposure?.matched ?? null,
+            brightness,
+            yolo_label: detection.label,
+            yolo_score: detection.score,
+            box: detection.box
+              ? {
+                  width: Math.round(detection.box.width),
+                  height: Math.round(detection.box.height),
+                }
+              : null,
+            top_level: measurement?.top_level ?? null,
+            bottom_level: measurement?.bottom_level ?? null,
+            contrast: measurement?.contrast ?? null,
+            clipped_ratio: measurement?.clipped_ratio ?? null,
+            method: judgement.method,
+            state: judgement.state,
+            color: judgement.color,
+          },
+          ...current,
+        ].slice(0, FRAME_LOG_LIMIT),
+      );
       const frames = [
         ...framesRef.current,
         {
@@ -417,8 +537,21 @@ export default function TestPage() {
       const input = sanitizeTimelineInput(buildTimelineInput(frames));
       setLiveTimeline(input ? summarizeTimeline(input) : null);
     } catch (caught) {
-      setError(
-        caught instanceof Error ? caught.message : "YOLO の判定に失敗しました。",
+      const message =
+        caught instanceof Error ? caught.message : "YOLO の判定に失敗しました。";
+      setError(message);
+      setFrameLog((current) =>
+        [
+          {
+            time: new Date().toISOString(),
+            source,
+            code: "error",
+            error: message,
+            shutter: live?.shutter ?? exposure?.shutter ?? null,
+            iso: live?.iso ?? exposure?.iso ?? null,
+          },
+          ...current,
+        ].slice(0, FRAME_LOG_LIMIT),
       );
     } finally {
       detectingRef.current = false;
@@ -1075,7 +1208,8 @@ export default function TestPage() {
                           <th className="pr-2">検出</th>
                           <th className="pr-2">判定可/点灯</th>
                           <th className="pr-2">明暗比</th>
-                          <th>白飛び</th>
+                          <th className="pr-2">白飛び</th>
+                          <th>主な失敗</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1101,10 +1235,21 @@ export default function TestPage() {
                               {step.judgeable}/{step.lit}
                             </td>
                             <td className="pr-2">{step.contrast ?? "—"}</td>
-                            <td>
+                            <td className="pr-2">
                               {step.clipped_ratio === null
                                 ? "—"
                                 : `${Math.round(step.clipped_ratio * 100)}%`}
+                            </td>
+                            <td
+                              className={`whitespace-nowrap ${
+                                step.failure
+                                  ? stageStyle[DIAGNOSIS[step.failure.code].stage].text
+                                  : stageStyle.ok.text
+                              }`}
+                            >
+                              {step.failure
+                                ? `${DIAGNOSIS[step.failure.code].label} ${step.failure.count}/${step.failure.total}`
+                                : "なし"}
                             </td>
                           </tr>
                         ))}
@@ -1161,6 +1306,134 @@ export default function TestPage() {
             {error}
           </p>
         ) : null}
+
+        <section className="rounded-2xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-lg font-medium">
+              失敗の診断（直近{FRAME_SUMMARY_FRAMES}フレーム ≒{" "}
+              {(FRAME_SUMMARY_FRAMES * FRAME_INTERVAL_MS) / 1000}秒）
+            </h2>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                className="rounded-full border border-zinc-300 px-4 py-2 text-sm dark:border-zinc-700 disabled:opacity-50"
+                onClick={() =>
+                  downloadJson(`frame-diagnosis-${Date.now()}.json`, frameLog)
+                }
+                disabled={frameLog.length === 0}
+              >
+                JSONを保存（{frameLog.length}件）
+              </button>
+              <button
+                type="button"
+                className="rounded-full border border-zinc-300 px-4 py-2 text-sm dark:border-zinc-700 disabled:opacity-50"
+                onClick={() => setFrameLog([])}
+                disabled={frameLog.length === 0}
+              >
+                消去
+              </button>
+            </div>
+          </div>
+          {frameLog.length === 0 ? (
+            <p className="mt-2 text-sm text-zinc-500">
+              実験を開始すると、0.1秒ごとの判定がどの段階で失敗したかを記録します。
+            </p>
+          ) : (
+            <div className="mt-3 flex flex-col gap-4">
+              <DiagnosisSummary entries={frameLog.slice(0, FRAME_SUMMARY_FRAMES)} />
+              <div className="max-h-96 overflow-auto text-xs">
+                <table className="w-full min-w-[900px] border-collapse text-left">
+                  <thead className="sticky top-0 bg-white dark:bg-zinc-950">
+                    <tr className="border-b border-zinc-200 dark:border-zinc-800">
+                      <th className="py-1.5 pr-3">時刻</th>
+                      <th className="py-1.5 pr-3">診断</th>
+                      <th className="py-1.5 pr-3">露光</th>
+                      <th className="py-1.5 pr-3">画面の明るさ</th>
+                      <th className="py-1.5 pr-3">YOLO</th>
+                      <th className="py-1.5 pr-3">枠（幅×高さ）</th>
+                      <th className="py-1.5 pr-3">上／下の明るさ</th>
+                      <th className="py-1.5 pr-3">明暗比</th>
+                      <th className="py-1.5 pr-3">白飛び</th>
+                      <th className="py-1.5 pr-3">判定</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {frameLog.slice(0, FRAME_TABLE_ROWS).map((entry) => {
+                      const stage = DIAGNOSIS[entry.code].stage;
+                      return (
+                        <tr
+                          key={entry.time}
+                          className="border-b border-zinc-100 font-mono dark:border-zinc-900"
+                        >
+                          <td className="py-1 pr-3 whitespace-nowrap">
+                            {formatLogTime(entry.time)}
+                          </td>
+                          <td
+                            className={`py-1 pr-3 whitespace-nowrap font-sans font-medium ${stageStyle[stage].text}`}
+                          >
+                            {DIAGNOSIS[entry.code].label}
+                            {entry.clipped ? "（白飛び多）" : ""}
+                            {entry.error ? `: ${entry.error}` : ""}
+                          </td>
+                          <td className="py-1 pr-3 whitespace-nowrap">
+                            {entry.source === "camera"
+                              ? `${formatShutter(entry.shutter)} / ISO ${entry.iso ?? "—"}${entry.exposure_matched === false ? " ⚠未反映" : ""}`
+                              : "動画"}
+                          </td>
+                          <td className="py-1 pr-3">{entry.brightness ?? "—"}</td>
+                          <td className="py-1 pr-3 whitespace-nowrap">
+                            {entry.yolo_label
+                              ? `${detectionLabel[entry.yolo_label] ?? entry.yolo_label} ${entry.yolo_score}`
+                              : "なし"}
+                          </td>
+                          <td className="py-1 pr-3">
+                            {entry.box ? `${entry.box.width}×${entry.box.height}` : "—"}
+                          </td>
+                          <td className="py-1 pr-3">
+                            {entry.top_level === null || entry.top_level === undefined
+                              ? "—"
+                              : `${entry.top_level} / ${entry.bottom_level}`}
+                          </td>
+                          <td className="py-1 pr-3">{entry.contrast ?? "—"}</td>
+                          <td className="py-1 pr-3">
+                            {entry.clipped_ratio === null || entry.clipped_ratio === undefined
+                              ? "—"
+                              : `${Math.round(entry.clipped_ratio * 100)}%`}
+                          </td>
+                          <td className="py-1 pr-3 whitespace-nowrap font-sans">
+                            {entry.code === "error"
+                              ? "—"
+                              : `${formatFrameJudgement(entry)}（${judgeMethodLabel[entry.method] ?? "—"}）`}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <div className="text-xs leading-5 text-zinc-500">
+                <p>判定の流れと失敗の見分け方:</p>
+                <ul className="list-disc pl-5">
+                  <li>
+                    <span className={stageStyle.exposure.text}>露光</span>
+                    ：信号が見つからず、露光の設定がカメラに反映されていない、または画面全体が極端に暗い（明るさ8未満）・明るい（235超）。
+                  </li>
+                  <li>
+                    <span className={stageStyle.box.text}>信号の枠</span>
+                    ：YOLO が信号を見つけられない（確信度0.25未満）、または枠の高さが12px未満で明るさを測れない。
+                  </li>
+                  <li>
+                    <span className={stageStyle.color.text}>赤青の判定</span>
+                    ：枠は見つかったが YOLO の確信度が0.6未満で、上下の明るさでも決められない。明るいほうが80未満なら「暗くて消灯扱い」、上下の差が1.5倍未満なら「上下の差が小さい」。
+                  </li>
+                  <li>
+                    「暗くて消灯扱い」は点滅の消灯中でも出ます。点灯しているはずなのに続く場合は、露光が暗すぎる可能性があります。
+                  </li>
+                </ul>
+              </div>
+            </div>
+          )}
+        </section>
 
         <section className="rounded-2xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
           <h2 className="text-lg font-medium">信号点灯タイムライン（直近2秒）</h2>
