@@ -24,7 +24,11 @@ import {
 } from "@/lib/frameDiagnosis";
 import { combineSignalJudgement, measureLamps } from "@/lib/lampPosition";
 import { LLM_PROVIDERS, useLlmProvider } from "@/lib/llmProvider";
-import { createSignalDetector, MODEL_URL } from "@/lib/signalDetector";
+import {
+  DETECTION_THRESHOLD,
+  MODEL_URL,
+  createSignalDetector,
+} from "@/lib/signalDetector";
 import {
   FRAME_INTERVAL_MS,
   WINDOW_FRAMES,
@@ -50,6 +54,92 @@ const stageStyle = {
   ok: { bar: "bg-emerald-500", text: "text-emerald-700 dark:text-emerald-300", label: "成功" },
   error: { bar: "bg-zinc-500", text: "text-zinc-600 dark:text-zinc-400", label: "エラー" },
 };
+
+const SIGNAL_LABELS = ["signal_blue", "signal_off", "signal_red"];
+const CROSSWALK_LABEL = "pedestrian crossing";
+const NEAR_MISS_SCORE = 0.1;
+
+function summarizeYoloOutput(diagnostics) {
+  if (!diagnostics) return {};
+  const byName = Object.fromEntries(
+    diagnostics.classes.map((item) => [item.name, item]),
+  );
+  const signals = SIGNAL_LABELS.map((name) => byName[name]).filter(Boolean);
+  const bestSignal = signals.reduce(
+    (best, item) => (!best || item.score > best.score ? item : best),
+    null,
+  );
+  return {
+    video_size: diagnostics.video,
+    signal_scores: Object.fromEntries(
+      signals.map((item) => [item.name, item.score]),
+    ),
+    best_signal: bestSignal
+      ? {
+          label: bestSignal.name,
+          score: bestSignal.score,
+          box: bestSignal.box
+            ? {
+                width: Math.round(bestSignal.box.width),
+                height: Math.round(bestSignal.box.height),
+              }
+            : null,
+        }
+      : null,
+    crosswalk_score: byName[CROSSWALK_LABEL]?.score ?? null,
+  };
+}
+
+function median(values) {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+function YoloOutputSummary({ entries }) {
+  const withOutput = entries.filter((entry) => entry.best_signal);
+  if (withOutput.length === 0) return null;
+  const scores = withOutput.map((entry) => entry.best_signal.score);
+  const nearMiss = scores.filter(
+    (score) => score >= NEAR_MISS_SCORE && score < DETECTION_THRESHOLD,
+  ).length;
+  const detected = scores.filter((score) => score >= DETECTION_THRESHOLD).length;
+  const crosswalk = withOutput.filter(
+    (entry) => (entry.crosswalk_score ?? 0) >= DETECTION_THRESHOLD,
+  ).length;
+  const latest = withOutput[0];
+  const bestIndex = scores.indexOf(Math.max(...scores));
+  const bestEntry = withOutput[bestIndex];
+
+  return (
+    <div className="grid gap-1 rounded-xl bg-zinc-100 p-3 text-sm dark:bg-zinc-900 sm:grid-cols-2">
+      <p className="sm:col-span-2 font-medium">YOLO の生の出力（しきい値 {DETECTION_THRESHOLD} 未満も含む）</p>
+      <p>
+        カメラ映像の解像度:{" "}
+        {latest.video_size
+          ? `${latest.video_size.width}×${latest.video_size.height}`
+          : "—"}
+      </p>
+      <p>
+        信号の最高確信度: 最大 {Math.max(...scores)} ／ 中央値 {median(scores)}
+      </p>
+      <p>
+        最大のときの枠:{" "}
+        {bestEntry.best_signal.box
+          ? `${detectionLabel[bestEntry.best_signal.label]} ${bestEntry.best_signal.box.width}×${bestEntry.best_signal.box.height}`
+          : "—"}
+      </p>
+      <p>
+        検出（{DETECTION_THRESHOLD}以上）: {detected} ／ 惜しい（{NEAR_MISS_SCORE}〜
+        {DETECTION_THRESHOLD}）: {nearMiss} ／ 全 {withOutput.length} フレーム
+      </p>
+      <p>
+        横断歩道を検出（{DETECTION_THRESHOLD}以上）: {crosswalk} ／{" "}
+        {withOutput.length} フレーム
+      </p>
+    </div>
+  );
+}
 
 function formatLogTime(iso) {
   return iso.replace("T", " ").slice(11, 23);
@@ -520,6 +610,7 @@ export default function TestPage() {
             method: judgement.method,
             state: judgement.state,
             color: judgement.color,
+            ...summarizeYoloOutput(detection.diagnostics),
           },
           ...current,
         ].slice(0, FRAME_LOG_LIMIT),
@@ -1341,8 +1432,9 @@ export default function TestPage() {
           ) : (
             <div className="mt-3 flex flex-col gap-4">
               <DiagnosisSummary entries={frameLog.slice(0, FRAME_SUMMARY_FRAMES)} />
+              <YoloOutputSummary entries={frameLog.slice(0, FRAME_SUMMARY_FRAMES)} />
               <div className="max-h-96 overflow-auto text-xs">
-                <table className="w-full min-w-[900px] border-collapse text-left">
+                <table className="w-full min-w-[1200px] border-collapse text-left">
                   <thead className="sticky top-0 bg-white dark:bg-zinc-950">
                     <tr className="border-b border-zinc-200 dark:border-zinc-800">
                       <th className="py-1.5 pr-3">時刻</th>
@@ -1351,6 +1443,9 @@ export default function TestPage() {
                       <th className="py-1.5 pr-3">画面の明るさ</th>
                       <th className="py-1.5 pr-3">YOLO</th>
                       <th className="py-1.5 pr-3">枠（幅×高さ）</th>
+                      <th className="py-1.5 pr-3">最高確信度 青/消/赤</th>
+                      <th className="py-1.5 pr-3">最高の枠</th>
+                      <th className="py-1.5 pr-3">横断歩道</th>
                       <th className="py-1.5 pr-3">上／下の明るさ</th>
                       <th className="py-1.5 pr-3">明暗比</th>
                       <th className="py-1.5 pr-3">白飛び</th>
@@ -1389,6 +1484,19 @@ export default function TestPage() {
                           <td className="py-1 pr-3">
                             {entry.box ? `${entry.box.width}×${entry.box.height}` : "—"}
                           </td>
+                          <td className="py-1 pr-3 whitespace-nowrap">
+                            {entry.signal_scores
+                              ? SIGNAL_LABELS.map(
+                                  (name) => entry.signal_scores[name] ?? "—",
+                                ).join(" / ")
+                              : "—"}
+                          </td>
+                          <td className="py-1 pr-3 whitespace-nowrap">
+                            {entry.best_signal?.box
+                              ? `${entry.best_signal.box.width}×${entry.best_signal.box.height}`
+                              : "—"}
+                          </td>
+                          <td className="py-1 pr-3">{entry.crosswalk_score ?? "—"}</td>
                           <td className="py-1 pr-3">
                             {entry.top_level === null || entry.top_level === undefined
                               ? "—"
