@@ -839,7 +839,7 @@ export default function TestPage() {
                 ))}
               </div>
               <p className="text-xs text-zinc-500">
-                実行中に切り替えると次の解析から反映されます。ここでの選択はホームの案内にも使われます。
+                実行中に切り替えると次の解析から反映されます。実際の案内ページは /gpt と /gemini に分かれていて、ここでの選択には影響されません。
               </p>
             </fieldset>
 
