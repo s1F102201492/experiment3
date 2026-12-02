@@ -35,6 +35,14 @@ import {
   sanitizeTimelineInput,
   summarizeTimeline,
 } from "@/lib/signalTimeline";
+import {
+  CAMERA_ZOOM_OPTIONS,
+  YOLO_VIEW_OPTIONS,
+  applyCameraZoom,
+  computeCropRegion,
+  getYoloView,
+  readZoomSupport,
+} from "@/lib/viewOptions";
 
 const CAPTURE_WIDTH = 768;
 const JPEG_QUALITY = 0.65;
@@ -71,6 +79,14 @@ function summarizeYoloOutput(diagnostics) {
   );
   return {
     video_size: diagnostics.video,
+    crop: diagnostics.crop
+      ? {
+          viewId: diagnostics.crop.viewId,
+          zoom: diagnostics.crop.zoom,
+          width: diagnostics.crop.width,
+          height: diagnostics.crop.height,
+        }
+      : null,
     signal_scores: Object.fromEntries(
       signals.map((item) => [item.name, item.score]),
     ),
@@ -121,6 +137,12 @@ function YoloOutputSummary({ entries }) {
           : "—"}
       </p>
       <p>
+        YOLO への切り出し:{" "}
+        {latest.crop
+          ? `${getYoloView(latest.crop.viewId).label}（${latest.crop.width}×${latest.crop.height}）`
+          : "—"}
+      </p>
+      <p>
         信号の最高確信度: 最大 {Math.max(...scores)} ／ 中央値 {median(scores)}
       </p>
       <p>
@@ -137,6 +159,30 @@ function YoloOutputSummary({ entries }) {
         横断歩道を検出（{DETECTION_THRESHOLD}以上）: {crosswalk} ／{" "}
         {withOutput.length} フレーム
       </p>
+    </div>
+  );
+}
+
+function CropGuideOverlay({ videoWidth, videoHeight, viewId }) {
+  const crop = computeCropRegion(videoWidth, videoHeight, viewId);
+  if (crop.zoom <= 1) return null;
+  return (
+    <div
+      aria-hidden="true"
+      className="pointer-events-none absolute inset-0"
+    >
+      <div
+        className="absolute rounded border-2 border-dashed border-sky-300/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]"
+        style={{
+          left: `${(crop.x / videoWidth) * 100}%`,
+          top: `${(crop.y / videoHeight) * 100}%`,
+          width: `${(crop.width / videoWidth) * 100}%`,
+          height: `${(crop.height / videoHeight) * 100}%`,
+        }}
+      />
+      <span className="absolute bottom-2 right-2 rounded bg-sky-700/85 px-2 py-1 text-xs text-white">
+        YOLO {getYoloView(viewId).label}
+      </span>
     </div>
   );
 }
@@ -437,6 +483,16 @@ export default function TestPage() {
   const [manualCheck, setManualCheck] = useState(null);
   const [frameLog, setFrameLog] = useState([]);
   const liveExposureRef = useRef(null);
+  const [yoloViewId, setYoloViewId] = useState("full");
+  const [cameraZoomTarget, setCameraZoomTarget] = useState(1);
+  const [zoomSupport, setZoomSupport] = useState(null);
+  const [appliedZoom, setAppliedZoom] = useState(null);
+  const [videoSize, setVideoSize] = useState(null);
+  const yoloViewIdRef = useRef(yoloViewId);
+
+  useEffect(() => {
+    yoloViewIdRef.current = yoloViewId;
+  }, [yoloViewId]);
   const [manualShutter, setManualShutter] = useState(100);
   const [manualIso, setManualIso] = useState(null);
   const [appliedExposure, setAppliedExposure] = useState(null);
@@ -461,6 +517,9 @@ export default function TestPage() {
     setExposureHistory([]);
     liveExposureRef.current = null;
     setManualCheck(null);
+    setZoomSupport(null);
+    setAppliedZoom(null);
+    setVideoSize(null);
     updateAppliedExposure(null);
   }, [updateAppliedExposure]);
 
@@ -557,7 +616,9 @@ export default function TestPage() {
 
   const sampleFrame = useCallback(async () => {
     const video = videoRef.current;
-    const detection = await detectorRef.current.detect(video);
+    const detection = await detectorRef.current.detect(video, {
+      viewId: yoloViewIdRef.current,
+    });
     const measurement = measureLamps(video, detection.box);
     const judgement = combineSignalJudgement(detection, measurement);
     return { detection, measurement, position: judgement.position, judgement };
@@ -726,24 +787,67 @@ export default function TestPage() {
 
   const startCamera = useCallback(async () => {
     stopCamera();
+    // 中央切り出しでは元解像度が高いほど YOLO に渡す実効解像度が上がる
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: {
         facingMode: { ideal: "environment" },
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
       },
     });
     cameraStreamRef.current = stream;
     const video = videoRef.current;
     video.srcObject = stream;
     await video.play();
+    setVideoSize({
+      width: video.videoWidth,
+      height: video.videoHeight,
+    });
 
-    const support = readExposureSupport(stream.getVideoTracks()[0]);
+    const track = stream.getVideoTracks()[0];
+    const support = readExposureSupport(track);
     setExposureSupport(support);
     setManualIso(support.iso?.min ?? null);
     if (!support.manualExposure) setExposureMode("device");
-  }, [stopCamera]);
+
+    const zoom = readZoomSupport(track);
+    setZoomSupport(zoom);
+    if (zoom.supported && cameraZoomTarget > 1) {
+      const result = await applyCameraZoom(track, zoom, cameraZoomTarget);
+      setAppliedZoom(result.applied ? result.zoom : null);
+      setZoomSupport(readZoomSupport(track));
+    } else {
+      setAppliedZoom(zoom.current ?? 1);
+    }
+  }, [cameraZoomTarget, stopCamera]);
+
+  const applyZoomSetting = useCallback(
+    async (value) => {
+      setCameraZoomTarget(value);
+      const track = cameraStreamRef.current?.getVideoTracks()[0];
+      if (!track) {
+        setAppliedZoom(null);
+        return;
+      }
+      const support = readZoomSupport(track);
+      setZoomSupport(support);
+      if (!support.supported) {
+        setAppliedZoom(null);
+        setError("この端末のカメラはズームに対応していません。中央切り出しを試してください。");
+        return;
+      }
+      const result = await applyCameraZoom(track, support, value);
+      if (!result.applied) {
+        setError(result.reason || "ズームを設定できません。");
+        return;
+      }
+      setError("");
+      setAppliedZoom(result.zoom);
+      setZoomSupport(readZoomSupport(track));
+    },
+    [],
+  );
 
   const runCalibration = useCallback(async () => {
     if (calibratingRef.current) return null;
@@ -857,6 +961,9 @@ export default function TestPage() {
       video.src = url;
       video.muted = true;
       await video.play().catch(() => {});
+      if (video.videoWidth && video.videoHeight) {
+        setVideoSize({ width: video.videoWidth, height: video.videoHeight });
+      }
     },
     [stopCamera, stopLoop],
   );
@@ -982,7 +1089,19 @@ export default function TestPage() {
                       liveExposure.mode ??
                       "モード不明"}
                   </span>
+                  {appliedZoom && appliedZoom !== 1 ? (
+                    <span className="self-center rounded-lg bg-sky-700/85 px-2 py-1 text-xs">
+                      ズーム {Number(appliedZoom).toFixed(2)}×
+                    </span>
+                  ) : null}
                 </div>
+              ) : null}
+              {yoloViewId !== "full" && videoSize ? (
+                <CropGuideOverlay
+                  videoWidth={videoSize.width}
+                  videoHeight={videoSize.height}
+                  viewId={yoloViewId}
+                />
               ) : null}
               <canvas ref={canvasRef} className="hidden" />
             </div>
@@ -1067,7 +1186,7 @@ export default function TestPage() {
               </p>
             </fieldset>
 
-            <div className="flex flex-col gap-1 text-sm">
+            <div className="flex flex-col gap-2 text-sm">
               <p className="font-medium">YOLO 信号判定</p>
               <p className="text-zinc-600 dark:text-zinc-400">
                 モデル: {detectorStatusLabel[detectorStatus]}
@@ -1082,6 +1201,73 @@ export default function TestPage() {
                   推論が間に合っていません。点滅判定の精度が下がります。
                 </p>
               ) : null}
+
+              <fieldset className="flex flex-col gap-1">
+                <legend className="text-zinc-600 dark:text-zinc-400">
+                  YOLO への切り出し（ソフトズーム）
+                </legend>
+                <div className="flex flex-wrap gap-2">
+                  {YOLO_VIEW_OPTIONS.map((option) => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      aria-pressed={yoloViewId === option.id}
+                      className={`rounded-full px-3 py-1.5 text-xs ${
+                        yoloViewId === option.id
+                          ? "bg-zinc-950 text-white dark:bg-white dark:text-black"
+                          : "border border-zinc-300 dark:border-zinc-700"
+                      }`}
+                      onClick={() => setYoloViewId(option.id)}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-xs text-zinc-500">
+                  {getYoloView(yoloViewId).description}
+                  。実行中でも次のフレームから反映されます。映像の破線が YOLO
+                  に渡す範囲です。
+                </p>
+              </fieldset>
+
+              <fieldset className="flex flex-col gap-1">
+                <legend className="text-zinc-600 dark:text-zinc-400">
+                  カメラズーム
+                </legend>
+                <div className="flex flex-wrap gap-2">
+                  {CAMERA_ZOOM_OPTIONS.map((option) => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      aria-pressed={cameraZoomTarget === option.value}
+                      disabled={source !== "camera"}
+                      className={`rounded-full px-3 py-1.5 text-xs disabled:opacity-50 ${
+                        cameraZoomTarget === option.value
+                          ? "bg-zinc-950 text-white dark:bg-white dark:text-black"
+                          : "border border-zinc-300 dark:border-zinc-700"
+                      }`}
+                      onClick={() =>
+                        applyZoomSetting(option.value).catch((caught) =>
+                          setError(
+                            caught instanceof Error
+                              ? caught.message
+                              : "ズームを設定できません。",
+                          ),
+                        )
+                      }
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-xs text-zinc-500">
+                  {zoomSupport?.supported
+                    ? `対応 ${zoomSupport.min}〜${zoomSupport.max}（現在 ${appliedZoom ?? "—"}）。切り出しと併用できます。`
+                    : source === "camera"
+                      ? "この端末はカメラズーム非対応です。中央切り出しを使ってください。"
+                      : "カメラ起動後に対応状況を表示します。"}
+                </p>
+              </fieldset>
             </div>
 
             <fieldset className="flex flex-col gap-2 text-sm">
@@ -1439,6 +1625,7 @@ export default function TestPage() {
                     <tr className="border-b border-zinc-200 dark:border-zinc-800">
                       <th className="py-1.5 pr-3">時刻</th>
                       <th className="py-1.5 pr-3">診断</th>
+                      <th className="py-1.5 pr-3">切り出し</th>
                       <th className="py-1.5 pr-3">露光</th>
                       <th className="py-1.5 pr-3">画面の明るさ</th>
                       <th className="py-1.5 pr-3">YOLO</th>
@@ -1469,6 +1656,11 @@ export default function TestPage() {
                             {DIAGNOSIS[entry.code].label}
                             {entry.clipped ? "（白飛び多）" : ""}
                             {entry.error ? `: ${entry.error}` : ""}
+                          </td>
+                          <td className="py-1 pr-3 whitespace-nowrap">
+                            {entry.crop
+                              ? getYoloView(entry.crop.viewId).label
+                              : "—"}
                           </td>
                           <td className="py-1 pr-3 whitespace-nowrap">
                             {entry.source === "camera"
