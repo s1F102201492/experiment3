@@ -9,6 +9,7 @@ import {
 import { combineSignalJudgement, measureLamps } from "@/lib/lampPosition";
 import { createSignalDetector } from "@/lib/signalDetector";
 import { FRAME_INTERVAL_MS, WINDOW_FRAMES } from "@/lib/signalTimeline";
+import { chooseGuideOptics } from "@/lib/viewOptions";
 
 const CAPTURE_WIDTH = 768;
 const JPEG_QUALITY = 0.65;
@@ -72,6 +73,8 @@ export default function GuideScreen({ provider, providerLabel }) {
   const analyzeTimerRef = useRef(null);
   const exposureRef = useRef(null);
   const lastSpeechRef = useRef(null);
+  const viewIdRef = useRef("full");
+  const opticsRef = useRef(null);
 
   const [status, setStatus] = useState("idle");
   const [message, setMessage] = useState("");
@@ -90,6 +93,8 @@ export default function GuideScreen({ provider, providerLabel }) {
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     exposureRef.current = null;
+    viewIdRef.current = "full";
+    opticsRef.current = null;
     framesRef.current = [];
     updateStatus("idle");
     setAction(null);
@@ -133,7 +138,9 @@ export default function GuideScreen({ provider, providerLabel }) {
 
   const sampleFrame = useCallback(async () => {
     const video = videoRef.current;
-    const detection = await detectorRef.current.detect(video);
+    const detection = await detectorRef.current.detect(video, {
+      viewId: viewIdRef.current,
+    });
     const measurement = measureLamps(video, detection.box);
     const judgement = combineSignalJudgement(detection, measurement);
     return { detection, measurement, position: judgement.position, judgement };
@@ -207,8 +214,8 @@ export default function GuideScreen({ provider, providerLabel }) {
         audio: false,
         video: {
           facingMode: { ideal: "environment" },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
         },
       });
       streamRef.current = stream;
@@ -222,6 +229,12 @@ export default function GuideScreen({ provider, providerLabel }) {
       if (statusRef.current !== "preparing") return;
 
       const track = stream.getVideoTracks()[0];
+      // ズーム対応ならカメラズーム、非対応なら中央×2。両方は併用しない（手ブレに弱くなるため）
+      const optics = await chooseGuideOptics(track);
+      if (statusRef.current !== "preparing") return;
+      opticsRef.current = optics;
+      viewIdRef.current = optics.viewId;
+
       const support = readExposureSupport(track);
       if (support.manualExposure) {
         const result = await calibrateForScene({
@@ -250,10 +263,11 @@ export default function GuideScreen({ provider, providerLabel }) {
     framesRef.current = [];
     lastSpeechRef.current = { key: "start", at: Date.now() };
     updateStatus("running");
-    setMessage("案内を開始しました。");
+    const opticsLabel = opticsRef.current?.label ?? "標準";
+    setMessage(`案内を開始しました（${opticsLabel}）。`);
     vibrate(VIBRATE_START);
     speakJapanese(
-      `${providerLabel}で案内を開始します。止めるときは、画面をもう一度押してください。`,
+      `${providerLabel}で案内を開始します。${opticsLabel}で信号を見ます。信号のあたりにカメラを向けてください。止めるときは、画面をもう一度押してください。`,
     );
     frameTimerRef.current = setInterval(detectTick, FRAME_INTERVAL_MS);
     analyzeTimerRef.current = setInterval(analyze, ANALYZE_INTERVAL_MS);

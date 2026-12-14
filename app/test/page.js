@@ -39,7 +39,7 @@ import {
   CAMERA_ZOOM_OPTIONS,
   YOLO_VIEW_OPTIONS,
   applyCameraZoom,
-  computeCropRegion,
+  chooseGuideOptics,
   getYoloView,
   readZoomSupport,
 } from "@/lib/viewOptions";
@@ -163,30 +163,6 @@ function YoloOutputSummary({ entries }) {
   );
 }
 
-function CropGuideOverlay({ videoWidth, videoHeight, viewId }) {
-  const crop = computeCropRegion(videoWidth, videoHeight, viewId);
-  if (crop.zoom <= 1) return null;
-  return (
-    <div
-      aria-hidden="true"
-      className="pointer-events-none absolute inset-0"
-    >
-      <div
-        className="absolute rounded border-2 border-dashed border-sky-300/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]"
-        style={{
-          left: `${(crop.x / videoWidth) * 100}%`,
-          top: `${(crop.y / videoHeight) * 100}%`,
-          width: `${(crop.width / videoWidth) * 100}%`,
-          height: `${(crop.height / videoHeight) * 100}%`,
-        }}
-      />
-      <span className="absolute bottom-2 right-2 rounded bg-sky-700/85 px-2 py-1 text-xs text-white">
-        YOLO {getYoloView(viewId).label}
-      </span>
-    </div>
-  );
-}
-
 function formatLogTime(iso) {
   return iso.replace("T", " ").slice(11, 23);
 }
@@ -287,6 +263,28 @@ function buildTimelineInput(frames) {
     interval_ms: measuredIntervalMs(frames),
   };
 }
+
+function formatEvalSeconds(seconds) {
+  if (seconds == null || Number.isNaN(Number(seconds))) return "—";
+  return Number(seconds).toFixed(1);
+}
+
+function frameReferenceEndS(frame, source) {
+  if (!frame) return null;
+  if (source === "video" && typeof frame.video_time === "number") {
+    return frame.video_time;
+  }
+  if (typeof frame.session_ms === "number") {
+    return frame.session_ms / 1000;
+  }
+  return null;
+}
+
+const evalActionStyle = {
+  GO: "bg-emerald-800/90",
+  STOP: "bg-red-800/90",
+  WAIT: "bg-amber-700/90",
+};
 
 const actionLabel = {
   GO: "進む",
@@ -465,13 +463,19 @@ export default function TestPage() {
   const lastSpeechRef = useRef(null);
   const appliedExposureRef = useRef(null);
   const calibratingRef = useRef(false);
+  const sessionStartedAtRef = useRef(null);
+  const preparingRef = useRef(false);
 
   const [source, setSource] = useState("camera");
   const [videoName, setVideoName] = useState("");
   const [running, setRunning] = useState(false);
+  const [preparing, setPreparing] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState("");
   const [lastResult, setLastResult] = useState(null);
+  const [evalGuide, setEvalGuide] = useState(null);
+  const [sessionElapsedS, setSessionElapsedS] = useState(null);
+  const [liveYoloMs, setLiveYoloMs] = useState(null);
   const [logs, setLogs] = useState([]);
   const [detectorStatus, setDetectorStatus] = useState("idle");
   const [detectorBackend, setDetectorBackend] = useState("");
@@ -543,7 +547,9 @@ export default function TestPage() {
 
   const stopLoop = useCallback(() => {
     runningRef.current = false;
+    preparingRef.current = false;
     setRunning(false);
+    setPreparing(false);
     if (frameTimerRef.current) {
       clearInterval(frameTimerRef.current);
       frameTimerRef.current = null;
@@ -640,10 +646,19 @@ export default function TestPage() {
     const live = source === "camera" ? liveExposureRef.current : null;
     const exposure = source === "camera" ? appliedExposureRef.current : null;
     try {
+      const yoloStarted = performance.now();
       const sample = await sampleFrame();
+      const yoloMs = Math.round(performance.now() - yoloStarted);
+      const capturedAt = performance.now();
+      const sessionMs =
+        sessionStartedAtRef.current == null
+          ? null
+          : capturedAt - sessionStartedAtRef.current;
       const brightness = measureSceneBrightness(video);
       const { code, clipped } = diagnoseFrame({ ...sample, exposure, brightness });
       const { detection, measurement, judgement } = sample;
+      setLiveYoloMs(yoloMs);
+      if (sessionMs != null) setSessionElapsedS(sessionMs / 1000);
       setFrameLog((current) =>
         [
           {
@@ -651,6 +666,10 @@ export default function TestPage() {
             source,
             code,
             clipped,
+            session_ms: sessionMs == null ? null : Math.round(sessionMs),
+            video_time:
+              source === "video" ? Number(video.currentTime.toFixed(3)) : null,
+            yolo_ms: yoloMs,
             exposure_mode: live?.mode ?? null,
             shutter: live?.shutter ?? exposure?.shutter ?? null,
             iso: live?.iso ?? exposure?.iso ?? null,
@@ -681,7 +700,11 @@ export default function TestPage() {
         {
           state: sample.judgement.state,
           color: sample.judgement.color,
-          at: performance.now(),
+          at: capturedAt,
+          session_ms: sessionMs,
+          video_time:
+            source === "video" ? Number(video.currentTime.toFixed(3)) : null,
+          yolo_ms: yoloMs,
         },
       ].slice(-WINDOW_FRAMES);
       framesRef.current = frames;
@@ -717,8 +740,18 @@ export default function TestPage() {
     analyzingRef.current = true;
     setAnalyzing(true);
     const started = performance.now();
-    const timelineInput = buildTimelineInput(framesRef.current);
+    const windowFrames = framesRef.current;
+    const endFrame = windowFrames[windowFrames.length - 1];
+    const referenceEndS = frameReferenceEndS(endFrame, source);
+    const yoloDelayMs =
+      typeof endFrame?.yolo_ms === "number" ? endFrame.yolo_ms : null;
+    const timelineInput = buildTimelineInput(windowFrames);
     const cameraExposure = appliedExposureRef.current;
+    const evalMeta = {
+      reference_end_s: referenceEndS,
+      reference_source: source === "video" ? "video_time" : "session",
+      yolo_delay_ms: yoloDelayMs,
+    };
 
     try {
       const images = [captureFrame()];
@@ -739,7 +772,13 @@ export default function TestPage() {
         throw new Error(payload.error || "解析に失敗しました。");
       }
 
-      setLastResult({ ...payload, latencyMs });
+      setLastResult({ ...payload, latencyMs, ...evalMeta });
+      setEvalGuide({
+        message: payload.result.voice_message,
+        action: payload.result.recommended_action,
+        referenceEndS,
+        yoloDelayMs,
+      });
       announce(
         `${payload.result.recommended_action}/${payload.result.pedestrian_signal_display}`,
         payload.result.voice_message,
@@ -749,6 +788,7 @@ export default function TestPage() {
         {
           timestamp: new Date().toISOString(),
           source,
+          ...evalMeta,
           latency_ms: latencyMs,
           server_latency_ms: payload.server_latency_ms,
           provider: payload.provider,
@@ -766,11 +806,18 @@ export default function TestPage() {
       const latencyMs = Math.round(performance.now() - started);
       const message = caught instanceof Error ? caught.message : "不明なエラー";
       setError(message);
+      setEvalGuide({
+        message: "判定に失敗しました。止まってください。",
+        action: "STOP",
+        referenceEndS,
+        yoloDelayMs,
+      });
       announce("error", "判定に失敗しました。止まってください。");
       setLogs((current) => [
         {
           timestamp: new Date().toISOString(),
           source,
+          ...evalMeta,
           latency_ms: latencyMs,
           signal_timeline: timelineInput,
           camera_exposure: cameraExposure,
@@ -811,43 +858,58 @@ export default function TestPage() {
     setManualIso(support.iso?.min ?? null);
     if (!support.manualExposure) setExposureMode("device");
 
-    const zoom = readZoomSupport(track);
-    setZoomSupport(zoom);
-    if (zoom.supported && cameraZoomTarget > 1) {
-      const result = await applyCameraZoom(track, zoom, cameraZoomTarget);
-      setAppliedZoom(result.applied ? result.zoom : null);
-      setZoomSupport(readZoomSupport(track));
-    } else {
-      setAppliedZoom(zoom.current ?? 1);
-    }
-  }, [cameraZoomTarget, stopCamera]);
+    // 案内と同じ方針: ズーム対応ならカメラズーム＋全体、非対応なら中央×2（併用しない）
+    const optics = await chooseGuideOptics(track);
+    setZoomSupport(optics.zoomSupport);
+    setAppliedZoom(optics.cameraZoom);
+    setCameraZoomTarget(optics.cameraZoom > 1 ? optics.cameraZoom : 1);
+    setYoloViewId(optics.viewId);
+    yoloViewIdRef.current = optics.viewId;
+    return optics;
+  }, [stopCamera]);
 
-  const applyZoomSetting = useCallback(
-    async (value) => {
-      setCameraZoomTarget(value);
-      const track = cameraStreamRef.current?.getVideoTracks()[0];
-      if (!track) {
-        setAppliedZoom(null);
-        return;
-      }
-      const support = readZoomSupport(track);
-      setZoomSupport(support);
-      if (!support.supported) {
-        setAppliedZoom(null);
-        setError("この端末のカメラはズームに対応していません。中央切り出しを試してください。");
-        return;
-      }
-      const result = await applyCameraZoom(track, support, value);
-      if (!result.applied) {
-        setError(result.reason || "ズームを設定できません。");
-        return;
-      }
-      setError("");
-      setAppliedZoom(result.zoom);
-      setZoomSupport(readZoomSupport(track));
-    },
-    [],
-  );
+  const applyGuideOptics = useCallback(async () => {
+    const track = cameraStreamRef.current?.getVideoTracks()[0];
+    if (!track) {
+      setError("先にカメラを起動してください。");
+      return;
+    }
+    const optics = await chooseGuideOptics(track);
+    setZoomSupport(optics.zoomSupport);
+    setAppliedZoom(optics.cameraZoom);
+    setCameraZoomTarget(optics.cameraZoom > 1 ? optics.cameraZoom : 1);
+    setYoloViewId(optics.viewId);
+    yoloViewIdRef.current = optics.viewId;
+    setError("");
+  }, []);
+
+  const applyZoomSetting = useCallback(async (value) => {
+    setCameraZoomTarget(value);
+    const track = cameraStreamRef.current?.getVideoTracks()[0];
+    if (!track) {
+      setAppliedZoom(null);
+      return;
+    }
+    const support = readZoomSupport(track);
+    setZoomSupport(support);
+    if (!support.supported) {
+      setAppliedZoom(null);
+      setError(
+        "この端末のカメラはズームに対応していません。中央切り出しを試してください。",
+      );
+      return;
+    }
+    // ズームを使うときは切り出しを外し、手ブレに弱い併用を避ける
+    if (value > 1) setYoloViewId("full");
+    const result = await applyCameraZoom(track, support, value);
+    if (!result.applied) {
+      setError(result.reason || "ズームを設定できません。");
+      return;
+    }
+    setError("");
+    setAppliedZoom(result.zoom);
+    setZoomSupport(readZoomSupport(track));
+  }, []);
 
   const runCalibration = useCallback(async () => {
     if (calibratingRef.current) return null;
@@ -983,6 +1045,27 @@ export default function TestPage() {
     }
   }, [startCamera, stopLoop]);
 
+  const beginRunning = useCallback(
+    (announceText) => {
+      framesRef.current = [];
+      setLatestDetection(null);
+      setLiveTimeline(null);
+      setEvalGuide(null);
+      setLastResult(null);
+      setLiveYoloMs(null);
+      setSessionElapsedS(0);
+      sessionStartedAtRef.current = performance.now();
+      speakJapanese(announceText);
+      lastSpeechRef.current = { key: "start", at: Date.now() };
+
+      runningRef.current = true;
+      setRunning(true);
+      frameTimerRef.current = setInterval(detectTick, FRAME_INTERVAL_MS);
+      analyzeTimerRef.current = setInterval(analyze, ANALYZE_INTERVAL_MS);
+    },
+    [analyze, detectTick],
+  );
+
   const startExperiment = useCallback(async () => {
     setError("");
     window.speechSynthesis?.getVoices();
@@ -1013,24 +1096,96 @@ export default function TestPage() {
       return;
     }
 
-    framesRef.current = [];
-    setLatestDetection(null);
-    setLiveTimeline(null);
-    speakJapanese("実験を開始します。");
-    lastSpeechRef.current = { key: "start", at: Date.now() };
-
-    runningRef.current = true;
-    setRunning(true);
-    frameTimerRef.current = setInterval(detectTick, FRAME_INTERVAL_MS);
-    analyzeTimerRef.current = setInterval(analyze, ANALYZE_INTERVAL_MS);
+    beginRunning("実験を開始します。");
   }, [
-    analyze,
     applyExposureSettings,
-    detectTick,
+    beginRunning,
     ensureDetector,
     exposureMode,
     source,
     startCamera,
+  ]);
+
+  // 案内ページ（/gpt・/gemini）と同じ手順: 自動ズーム選択 → 自動露光 → 判定開始
+  const startAsGuideUser = useCallback(async () => {
+    if (preparingRef.current || runningRef.current) return;
+    setError("");
+    preparingRef.current = true;
+    setPreparing(true);
+    window.speechSynthesis?.getVoices();
+    speakJapanese(
+      "準備しています。案内と同じ自動ズームと露光調整を行います。",
+    );
+
+    try {
+      stopLoop();
+      preparingRef.current = true;
+      setPreparing(true);
+
+      if (videoObjectUrlRef.current) {
+        URL.revokeObjectURL(videoObjectUrlRef.current);
+        videoObjectUrlRef.current = null;
+      }
+      setVideoName("");
+      setSource("camera");
+      const video = videoRef.current;
+      video.removeAttribute("src");
+      video.load();
+
+      const optics = await startCamera();
+      if (!preparingRef.current) return;
+
+      await ensureDetector();
+      if (!preparingRef.current) return;
+
+      setExposureMode("calibrate");
+      setCalibrationScene("auto");
+
+      const track = cameraStreamRef.current?.getVideoTracks()[0];
+      const support = track ? readExposureSupport(track) : null;
+      if (support?.manualExposure) {
+        speakJapanese("露光を調整しています。");
+        const result = await calibrateForScene({
+          track,
+          support,
+          video: videoRef.current,
+          sampleFrame,
+          isCancelled: () => !preparingRef.current,
+        });
+        if (!preparingRef.current) return;
+        if (result.applied) updateAppliedExposure(result.applied);
+        setCalibration({
+          status: result.ok ? "done" : "failed",
+          steps: result.steps ?? [],
+          message: result.ok
+            ? "案内と同じ自動露光調整が完了しました。"
+            : "自動露光調整が完了しましたが、判定が不安定な可能性があります。",
+        });
+      } else if (track && support) {
+        updateAppliedExposure(await applyDeviceExposure(track, support));
+      }
+
+      if (!preparingRef.current) return;
+      beginRunning(
+        `案内と同じ手順で開始します。${optics?.label ?? "標準"}で信号を見ます。`,
+      );
+    } catch (caught) {
+      setError(
+        caught instanceof Error
+          ? caught.message
+          : "案内と同じ手順で開始できません。",
+      );
+    } finally {
+      preparingRef.current = false;
+      setPreparing(false);
+    }
+  }, [
+    beginRunning,
+    ensureDetector,
+    sampleFrame,
+    startCamera,
+    stopLoop,
+    updateAppliedExposure,
   ]);
 
   const resultTimeline = lastResult?.signal_timeline;
@@ -1052,60 +1207,122 @@ export default function TestPage() {
             横断歩道ナビゲーション実験
           </h1>
           <p className="max-w-2xl text-sm leading-6 text-zinc-600 dark:text-zinc-400">
-            カメラの露光時間と ISO を調整してちらつきと白飛びを抑え、0.1秒ごとに
-            YOLO26n（ブラウザ内）と信号機の上下の明るさで歩行者信号の点灯・消灯を判定します。
-            直近2秒分の結果と最新フレームを GPT-6 Luna または Gemini 3.8 Flash
-            に渡して、1秒ごとに日本語で案内します。プロバイダは下の「AI モデル」で切り替えます（未選択なら
-            .env.local の LLM_PROVIDER）。
+            上の映像枠は評価録画用です。カメラ映像・案内文・参照終端時刻（窓の終端）・YOLO遅延が同時に見えます。
+            「案内と同じ手順で開始」は /gpt・/gemini と同じ自動ズームと自動露光です。下の詳細操作は画面外にスクロールして構いません。
           </p>
         </header>
 
+        <section className="flex flex-col gap-3 rounded-2xl border-2 border-zinc-900 bg-zinc-950 p-3 text-white dark:border-zinc-100">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <h2 className="text-sm font-semibold tracking-wide">評価録画用ビュー</h2>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={startAsGuideUser}
+                disabled={
+                  running ||
+                  preparing ||
+                  detectorStatus === "loading" ||
+                  calibration.status === "running"
+                }
+                className="rounded-lg bg-yellow-400 px-4 py-2 text-sm font-bold text-black disabled:opacity-50"
+              >
+                {preparing
+                  ? "準備中（自動ズーム・露光）…"
+                  : running
+                    ? "実行中…"
+                    : "案内と同じ手順で開始"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  stopLoop();
+                  videoRef.current?.pause();
+                  window.speechSynthesis?.cancel();
+                }}
+                disabled={!running && !preparing}
+                className="rounded-lg border border-white/40 px-4 py-2 text-sm disabled:opacity-50"
+              >
+                停止
+              </button>
+            </div>
+          </div>
+          <div className="overflow-hidden rounded-xl bg-black">
+            <video
+              ref={videoRef}
+              className="aspect-[3/4] max-h-[58vh] w-full bg-black object-cover sm:aspect-video sm:max-h-[min(58vh,480px)] sm:object-contain"
+              playsInline
+              muted
+              controls={source === "video"}
+            />
+            <canvas ref={canvasRef} className="hidden" />
+          </div>
+          <div className="flex flex-col gap-2">
+            <p
+              className={`rounded-xl px-3 py-3 text-center text-2xl font-bold leading-snug sm:text-3xl ${
+                evalGuide
+                  ? evalActionStyle[evalGuide.action] ?? "bg-zinc-800"
+                  : "bg-zinc-800"
+              }`}
+            >
+              {evalGuide?.message ||
+                (preparing
+                  ? "準備中（案内と同じ自動調整）…"
+                  : running
+                    ? "案内を待っています…"
+                    : "「案内と同じ手順で開始」を押すと評価録画できます")}
+            </p>
+            <div className="grid grid-cols-2 gap-2 font-mono text-center text-sm sm:text-base">
+              <div className="rounded-md bg-zinc-800 px-2 py-2">
+                <p className="text-[11px] tracking-wider text-white/70">
+                  参照（窓の終端）
+                </p>
+                <p className="text-xl font-semibold sm:text-2xl">
+                  t={formatEvalSeconds(evalGuide?.referenceEndS)}s
+                </p>
+              </div>
+              <div className="rounded-md bg-zinc-800 px-2 py-2">
+                <p className="text-[11px] tracking-wider text-white/70">
+                  YOLO遅延
+                </p>
+                <p className="text-xl font-semibold sm:text-2xl">
+                  {evalGuide?.yoloDelayMs == null
+                    ? "—"
+                    : `${(evalGuide.yoloDelayMs / 1000).toFixed(2)}s`}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs text-zinc-300">
+              <span>経過 t={formatEvalSeconds(sessionElapsedS)}s</span>
+              <span>
+                {liveYoloMs != null ? `直近YOLO ${liveYoloMs} ms` : "直近YOLO —"}
+              </span>
+              {source === "camera" && liveExposure ? (
+                <span
+                  className={
+                    liveExposure.shutter && !isFlickerSafe(liveExposure.shutter)
+                      ? "text-amber-300"
+                      : ""
+                  }
+                >
+                  SS {formatShutter(liveExposure.shutter)} / ISO{" "}
+                  {liveExposure.iso ?? "—"}
+                  {appliedZoom && appliedZoom !== 1
+                    ? ` / ${Number(appliedZoom).toFixed(2)}×`
+                    : ""}
+                </span>
+              ) : yoloViewId !== "full" ? (
+                <span>YOLO {getYoloView(yoloViewId).label}</span>
+              ) : null}
+            </div>
+          </div>
+          <p className="px-1 text-xs leading-5 text-zinc-300">
+            映像には文字を重ねていません。内容正答率は下の案内文を「参照 t」の映像と比べます（次の案内まで同じ参照で評価）。遅延は YOLO遅延（窓終端フレームの推論時間）です。
+          </p>
+        </section>
+
         <section className="grid gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
           <div className="flex flex-col gap-4">
-            <div className="relative overflow-hidden rounded-2xl border border-zinc-200 bg-black dark:border-zinc-800">
-              <video
-                ref={videoRef}
-                className="aspect-video w-full bg-black object-contain"
-                playsInline
-                muted
-                controls={source === "video"}
-              />
-              {source === "camera" && liveExposure ? (
-                <div className="pointer-events-none absolute left-2 top-2 flex flex-wrap gap-2 font-mono text-white">
-                  <span
-                    className={`rounded-lg px-3 py-1.5 text-lg font-semibold ${
-                      liveExposure.shutter && !isFlickerSafe(liveExposure.shutter)
-                        ? "bg-amber-600/85"
-                        : "bg-black/70"
-                    }`}
-                  >
-                    SS {formatShutter(liveExposure.shutter)}
-                  </span>
-                  <span className="rounded-lg bg-black/70 px-3 py-1.5 text-lg font-semibold">
-                    ISO {liveExposure.iso ?? "—"}
-                  </span>
-                  <span className="self-center rounded-lg bg-black/70 px-2 py-1 text-xs">
-                    {trackExposureModeLabel[liveExposure.mode] ??
-                      liveExposure.mode ??
-                      "モード不明"}
-                  </span>
-                  {appliedZoom && appliedZoom !== 1 ? (
-                    <span className="self-center rounded-lg bg-sky-700/85 px-2 py-1 text-xs">
-                      ズーム {Number(appliedZoom).toFixed(2)}×
-                    </span>
-                  ) : null}
-                </div>
-              ) : null}
-              {yoloViewId !== "full" && videoSize ? (
-                <CropGuideOverlay
-                  videoWidth={videoSize.width}
-                  videoHeight={videoSize.height}
-                  viewId={yoloViewId}
-                />
-              ) : null}
-              <canvas ref={canvasRef} className="hidden" />
-            </div>
-
             {source === "camera" && exposureHistory.length > 0 ? (
               <div className="rounded-2xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
                 <h2 className="text-sm font-medium">
@@ -1128,7 +1345,11 @@ export default function TestPage() {
                   {EXPOSURE_POLL_MS} ms ごとにカメラから読み取った値です。1/120秒より短いシャッターは橙色で表示します。
                 </p>
               </div>
-            ) : null}
+            ) : (
+              <div className="rounded-2xl border border-dashed border-zinc-300 p-4 text-sm text-zinc-500 dark:border-zinc-700">
+                詳細診断・手動調整は右側と下にあります。評価撮影時は上の録画用ビューだけが画面に入れば十分です。
+              </div>
+            )}
           </div>
 
           <div className="flex flex-col gap-4 rounded-2xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-950">
@@ -1202,6 +1423,26 @@ export default function TestPage() {
                 </p>
               ) : null}
 
+              <button
+                type="button"
+                className="self-start rounded-full border border-zinc-300 px-3 py-1.5 text-xs dark:border-zinc-700 disabled:opacity-50"
+                disabled={source !== "camera" || !videoSize}
+                onClick={() =>
+                  applyGuideOptics().catch((caught) =>
+                    setError(
+                      caught instanceof Error
+                        ? caught.message
+                        : "案内用の設定を適用できません。",
+                    ),
+                  )
+                }
+              >
+                案内と同じ設定を適用
+              </button>
+              <p className="text-xs text-zinc-500">
+                案内ページは、カメラズーム対応ならズーム＋全体、非対応なら中央×2です。ズームと切り出しは併用しません。
+              </p>
+
               <fieldset className="flex flex-col gap-1">
                 <legend className="text-zinc-600 dark:text-zinc-400">
                   YOLO への切り出し（ソフトズーム）
@@ -1217,7 +1458,13 @@ export default function TestPage() {
                           ? "bg-zinc-950 text-white dark:bg-white dark:text-black"
                           : "border border-zinc-300 dark:border-zinc-700"
                       }`}
-                      onClick={() => setYoloViewId(option.id)}
+                      onClick={() => {
+                        setYoloViewId(option.id);
+                        // 切り出しを使うときはズームを外し、手ブレに弱い併用を避ける
+                        if (option.id !== "full" && (appliedZoom ?? 1) > 1) {
+                          applyZoomSetting(1).catch(() => {});
+                        }
+                      }}
                     >
                       {option.label}
                     </button>
@@ -1239,10 +1486,12 @@ export default function TestPage() {
                     <button
                       key={option.id}
                       type="button"
-                      aria-pressed={cameraZoomTarget === option.value}
+                      aria-pressed={
+                        Math.abs((cameraZoomTarget || 1) - option.value) < 0.05
+                      }
                       disabled={source !== "camera"}
                       className={`rounded-full px-3 py-1.5 text-xs disabled:opacity-50 ${
-                        cameraZoomTarget === option.value
+                        Math.abs((cameraZoomTarget || 1) - option.value) < 0.05
                           ? "bg-zinc-950 text-white dark:bg-white dark:text-black"
                           : "border border-zinc-300 dark:border-zinc-700"
                       }`}
@@ -1262,9 +1511,9 @@ export default function TestPage() {
                 </div>
                 <p className="text-xs text-zinc-500">
                   {zoomSupport?.supported
-                    ? `対応 ${zoomSupport.min}〜${zoomSupport.max}（現在 ${appliedZoom ?? "—"}）。切り出しと併用できます。`
+                    ? `対応 ${zoomSupport.min}〜${zoomSupport.max}（現在 ${appliedZoom ?? "—"}）。ズーム時は切り出しを「全体」に戻します。`
                     : source === "camera"
-                      ? "この端末はカメラズーム非対応です。中央切り出しを使ってください。"
+                      ? "この端末はカメラズーム非対応です。案内では中央×2を使います。"
                       : "カメラ起動後に対応状況を表示します。"}
                 </p>
               </fieldset>
@@ -1540,9 +1789,23 @@ export default function TestPage() {
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
+                onClick={startAsGuideUser}
+                disabled={
+                  running ||
+                  preparing ||
+                  detectorStatus === "loading" ||
+                  calibration.status === "running"
+                }
+                className="rounded-full bg-yellow-400 px-5 py-2.5 text-sm font-bold text-black disabled:opacity-50"
+              >
+                {preparing ? "準備中…" : "案内と同じ手順で開始"}
+              </button>
+              <button
+                type="button"
                 onClick={startExperiment}
                 disabled={
                   running ||
+                  preparing ||
                   detectorStatus === "loading" ||
                   calibration.status === "running"
                 }
@@ -1556,7 +1819,7 @@ export default function TestPage() {
                     ? "モデル読み込み中…"
                     : calibration.status === "running"
                       ? "露光を調整中…"
-                      : "実験を開始"}
+                      : "実験を開始（手動設定を使用）"}
               </button>
               <button
                 type="button"
@@ -1565,15 +1828,16 @@ export default function TestPage() {
                   videoRef.current?.pause();
                   window.speechSynthesis?.cancel();
                 }}
-                disabled={!running}
+                disabled={!running && !preparing}
                 className="rounded-full border border-zinc-300 px-5 py-2.5 text-sm dark:border-zinc-700 disabled:opacity-50"
               >
                 停止
               </button>
             </div>
             <p className="text-xs leading-5 text-zinc-500">
-              開始ボタンが最初の操作になり、以降の案内は自動再生されます。モデルは{" "}
-              {MODEL_URL} から読み込みます。
+              評価撮影は「案内と同じ手順で開始」を使ってください（自動ズーム・自動露光）。
+              「実験を開始」は右側の手動設定を使います。モデルは {MODEL_URL}{" "}
+              から読み込みます。
             </p>
           </div>
         </section>
@@ -1818,7 +2082,17 @@ export default function TestPage() {
               <p>
                 モデル: {lastResult.provider ?? "—"} / {lastResult.model ?? "—"}
               </p>
-              <p>レイテンシ: {lastResult.latencyMs} ms</p>
+              <p>
+                参照（窓の終端）: t=
+                {formatEvalSeconds(lastResult.reference_end_s)}s
+              </p>
+              <p>
+                YOLO遅延:{" "}
+                {lastResult.yolo_delay_ms == null
+                  ? "—"
+                  : `${lastResult.yolo_delay_ms} ms`}
+              </p>
+              <p>LLMレイテンシ: {lastResult.latencyMs} ms</p>
               <p>
                 推定コスト: ${lastResult.cost_usd_estimate?.toFixed(6)} / 回
               </p>
@@ -1859,12 +2133,14 @@ export default function TestPage() {
             {logs.length === 0 ? (
               <p className="text-zinc-500">ログはまだありません。</p>
             ) : (
-              <table className="w-full min-w-[1020px] border-collapse text-left">
+              <table className="w-full min-w-[1180px] border-collapse text-left">
                 <thead>
                   <tr className="border-b border-zinc-200 dark:border-zinc-800">
                     <th className="py-2 pr-3">時刻</th>
                     <th className="py-2 pr-3">入力</th>
-                    <th className="py-2 pr-3">ms</th>
+                    <th className="py-2 pr-3">参照t</th>
+                    <th className="py-2 pr-3">YOLO遅延</th>
+                    <th className="py-2 pr-3">LLM ms</th>
                     <th className="py-2 pr-3">露光</th>
                     <th className="py-2 pr-3">YOLO判定</th>
                     <th className="py-2 pr-3">信号</th>
@@ -1884,6 +2160,14 @@ export default function TestPage() {
                         {log.timestamp.replace("T", " ").slice(11, 19)}
                       </td>
                       <td className="py-2 pr-3">{log.source}</td>
+                      <td className="py-2 pr-3 whitespace-nowrap">
+                        {formatEvalSeconds(log.reference_end_s)}s
+                      </td>
+                      <td className="py-2 pr-3 whitespace-nowrap">
+                        {log.yolo_delay_ms == null
+                          ? "—"
+                          : `${log.yolo_delay_ms}ms`}
+                      </td>
                       <td className="py-2 pr-3">{log.latency_ms}</td>
                       <td className="py-2 pr-3 whitespace-nowrap">
                         {log.camera_exposure
