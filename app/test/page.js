@@ -465,6 +465,7 @@ export default function TestPage() {
   const calibratingRef = useRef(false);
   const sessionStartedAtRef = useRef(null);
   const preparingRef = useRef(false);
+  const frameLogIdRef = useRef(0);
 
   const [source, setSource] = useState("camera");
   const [videoName, setVideoName] = useState("");
@@ -659,41 +660,40 @@ export default function TestPage() {
       const { detection, measurement, judgement } = sample;
       setLiveYoloMs(yoloMs);
       if (sessionMs != null) setSessionElapsedS(sessionMs / 1000);
+      const frameEntry = {
+        id: (frameLogIdRef.current += 1),
+        time: new Date().toISOString(),
+        source,
+        code,
+        clipped,
+        session_ms: sessionMs == null ? null : Math.round(sessionMs),
+        video_time:
+          source === "video" ? Number(video.currentTime.toFixed(3)) : null,
+        yolo_ms: yoloMs,
+        exposure_mode: live?.mode ?? null,
+        shutter: live?.shutter ?? exposure?.shutter ?? null,
+        iso: live?.iso ?? exposure?.iso ?? null,
+        exposure_matched: exposure?.matched ?? null,
+        brightness,
+        yolo_label: detection.label,
+        yolo_score: detection.score,
+        box: detection.box
+          ? {
+              width: Math.round(detection.box.width),
+              height: Math.round(detection.box.height),
+            }
+          : null,
+        top_level: measurement?.top_level ?? null,
+        bottom_level: measurement?.bottom_level ?? null,
+        contrast: measurement?.contrast ?? null,
+        clipped_ratio: measurement?.clipped_ratio ?? null,
+        method: judgement.method,
+        state: judgement.state,
+        color: judgement.color,
+        ...summarizeYoloOutput(detection.diagnostics),
+      };
       setFrameLog((current) =>
-        [
-          {
-            time: new Date().toISOString(),
-            source,
-            code,
-            clipped,
-            session_ms: sessionMs == null ? null : Math.round(sessionMs),
-            video_time:
-              source === "video" ? Number(video.currentTime.toFixed(3)) : null,
-            yolo_ms: yoloMs,
-            exposure_mode: live?.mode ?? null,
-            shutter: live?.shutter ?? exposure?.shutter ?? null,
-            iso: live?.iso ?? exposure?.iso ?? null,
-            exposure_matched: exposure?.matched ?? null,
-            brightness,
-            yolo_label: detection.label,
-            yolo_score: detection.score,
-            box: detection.box
-              ? {
-                  width: Math.round(detection.box.width),
-                  height: Math.round(detection.box.height),
-                }
-              : null,
-            top_level: measurement?.top_level ?? null,
-            bottom_level: measurement?.bottom_level ?? null,
-            contrast: measurement?.contrast ?? null,
-            clipped_ratio: measurement?.clipped_ratio ?? null,
-            method: judgement.method,
-            state: judgement.state,
-            color: judgement.color,
-            ...summarizeYoloOutput(detection.diagnostics),
-          },
-          ...current,
-        ].slice(0, FRAME_LOG_LIMIT),
+        [frameEntry, ...current].slice(0, FRAME_LOG_LIMIT),
       );
       const frames = [
         ...framesRef.current,
@@ -715,18 +715,17 @@ export default function TestPage() {
       const message =
         caught instanceof Error ? caught.message : "YOLO の判定に失敗しました。";
       setError(message);
+      const frameEntry = {
+        id: (frameLogIdRef.current += 1),
+        time: new Date().toISOString(),
+        source,
+        code: "error",
+        error: message,
+        shutter: live?.shutter ?? exposure?.shutter ?? null,
+        iso: live?.iso ?? exposure?.iso ?? null,
+      };
       setFrameLog((current) =>
-        [
-          {
-            time: new Date().toISOString(),
-            source,
-            code: "error",
-            error: message,
-            shutter: live?.shutter ?? exposure?.shutter ?? null,
-            iso: live?.iso ?? exposure?.iso ?? null,
-          },
-          ...current,
-        ].slice(0, FRAME_LOG_LIMIT),
+        [frameEntry, ...current].slice(0, FRAME_LOG_LIMIT),
       );
     } finally {
       detectingRef.current = false;
@@ -1106,15 +1105,19 @@ export default function TestPage() {
     startCamera,
   ]);
 
-  // 案内ページ（/gpt・/gemini）と同じ手順: 自動ズーム選択 → 自動露光 → 判定開始
-  const startAsGuideUser = useCallback(async () => {
+  // 案内ページ（/gpt・/gemini）と同じ手順: 選んだモデル → 自動ズーム → 自動露光 → 判定開始
+  const startAsGuideUser = useCallback(async (nextProvider) => {
     if (preparingRef.current || runningRef.current) return;
+    const selected = LLM_PROVIDERS.find((item) => item.id === nextProvider);
+    if (!selected) return;
+    if (available && !available[selected.id]) return;
+    setProvider(selected.id);
     setError("");
     preparingRef.current = true;
     setPreparing(true);
     window.speechSynthesis?.getVoices();
     speakJapanese(
-      "準備しています。案内と同じ自動ズームと露光調整を行います。",
+      `${selected.label}で準備しています。案内と同じ自動ズームと露光調整を行います。`,
     );
 
     try {
@@ -1167,7 +1170,7 @@ export default function TestPage() {
 
       if (!preparingRef.current) return;
       beginRunning(
-        `案内と同じ手順で開始します。${optics?.label ?? "標準"}で信号を見ます。`,
+        `${selected.label}で、案内と同じ手順で開始します。${optics?.label ?? "標準"}で信号を見ます。`,
       );
     } catch (caught) {
       setError(
@@ -1180,9 +1183,11 @@ export default function TestPage() {
       setPreparing(false);
     }
   }, [
+    available,
     beginRunning,
     ensureDetector,
     sampleFrame,
+    setProvider,
     startCamera,
     stopLoop,
     updateAppliedExposure,
@@ -1197,6 +1202,17 @@ export default function TestPage() {
       (Boolean(exposureSupport.iso) && manualCheck.requested.iso !== manualIso));
   const formatExposurePair = (value) =>
     `${formatShutter(value?.shutter)}・ISO ${value?.iso ?? "—"}`;
+  const guideStartBusy =
+    running ||
+    preparing ||
+    detectorStatus === "loading" ||
+    calibration.status === "running";
+  const guideStartLabel = (item) => {
+    if (available && !available[item.id]) return `${item.label}（キー未設定）`;
+    if (preparing && provider === item.id) return "準備中…";
+    if (running && provider === item.id) return "実行中…";
+    return `${item.label}で案内と同じ手順で開始`;
+  };
 
   return (
     <div className="min-h-full bg-zinc-50 text-zinc-950 dark:bg-black dark:text-zinc-50">
@@ -1208,7 +1224,7 @@ export default function TestPage() {
           </h1>
           <p className="max-w-2xl text-sm leading-6 text-zinc-600 dark:text-zinc-400">
             上の映像枠は評価録画用です。カメラ映像・案内文・参照終端時刻（窓の終端）・YOLO遅延が同時に見えます。
-            「案内と同じ手順で開始」は /gpt・/gemini と同じ自動ズームと自動露光です。下の詳細操作は画面外にスクロールして構いません。
+            「GPTで案内と同じ手順で開始」「Geminiで案内と同じ手順で開始」は、それぞれの案内ページと同じ自動ズームと自動露光で、押したモデルで解析します。下の詳細操作は画面外にスクロールして構いません。
           </p>
         </header>
 
@@ -1216,23 +1232,17 @@ export default function TestPage() {
           <div className="flex flex-wrap items-center justify-between gap-2 px-1">
             <h2 className="text-sm font-semibold tracking-wide">評価録画用ビュー</h2>
             <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={startAsGuideUser}
-                disabled={
-                  running ||
-                  preparing ||
-                  detectorStatus === "loading" ||
-                  calibration.status === "running"
-                }
-                className="rounded-lg bg-yellow-400 px-4 py-2 text-sm font-bold text-black disabled:opacity-50"
-              >
-                {preparing
-                  ? "準備中（自動ズーム・露光）…"
-                  : running
-                    ? "実行中…"
-                    : "案内と同じ手順で開始"}
-              </button>
+              {LLM_PROVIDERS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => startAsGuideUser(item.id)}
+                  disabled={guideStartBusy || Boolean(available && !available[item.id])}
+                  className="rounded-lg bg-yellow-400 px-4 py-2 text-sm font-bold text-black disabled:opacity-50"
+                >
+                  {guideStartLabel(item)}
+                </button>
+              ))}
               <button
                 type="button"
                 onClick={() => {
@@ -1270,7 +1280,7 @@ export default function TestPage() {
                   ? "準備中（案内と同じ自動調整）…"
                   : running
                     ? "案内を待っています…"
-                    : "「案内と同じ手順で開始」を押すと評価録画できます")}
+                    : "「GPTで案内と同じ手順で開始」か「Geminiで案内と同じ手順で開始」を押すと評価録画できます")}
             </p>
             <div className="grid grid-cols-2 gap-2 font-mono text-center text-sm sm:text-base">
               <div className="rounded-md bg-zinc-800 px-2 py-2">
@@ -1787,19 +1797,17 @@ export default function TestPage() {
             </fieldset>
 
             <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={startAsGuideUser}
-                disabled={
-                  running ||
-                  preparing ||
-                  detectorStatus === "loading" ||
-                  calibration.status === "running"
-                }
-                className="rounded-full bg-yellow-400 px-5 py-2.5 text-sm font-bold text-black disabled:opacity-50"
-              >
-                {preparing ? "準備中…" : "案内と同じ手順で開始"}
-              </button>
+              {LLM_PROVIDERS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => startAsGuideUser(item.id)}
+                  disabled={guideStartBusy || Boolean(available && !available[item.id])}
+                  className="rounded-full bg-yellow-400 px-5 py-2.5 text-sm font-bold text-black disabled:opacity-50"
+                >
+                  {guideStartLabel(item)}
+                </button>
+              ))}
               <button
                 type="button"
                 onClick={startExperiment}
@@ -1835,8 +1843,8 @@ export default function TestPage() {
               </button>
             </div>
             <p className="text-xs leading-5 text-zinc-500">
-              評価撮影は「案内と同じ手順で開始」を使ってください（自動ズーム・自動露光）。
-              「実験を開始」は右側の手動設定を使います。モデルは {MODEL_URL}{" "}
+              評価撮影は「GPTで案内と同じ手順で開始」または「Geminiで案内と同じ手順で開始」を使ってください（自動ズーム・自動露光。押したモデルで解析します）。
+              「実験を開始」は右側の手動設定と、その時点の AI モデルを使います。信号判定のモデルは {MODEL_URL}{" "}
               から読み込みます。
             </p>
           </div>
@@ -1908,7 +1916,7 @@ export default function TestPage() {
                       const stage = DIAGNOSIS[entry.code].stage;
                       return (
                         <tr
-                          key={entry.time}
+                          key={entry.id}
                           className="border-b border-zinc-100 font-mono dark:border-zinc-900"
                         >
                           <td className="py-1 pr-3 whitespace-nowrap">
